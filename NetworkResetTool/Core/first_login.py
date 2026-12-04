@@ -9,10 +9,11 @@ class HuaweiFirstLogin:
         self.default_password = "admin@huawei.com"
         self.new_password = "Qq123456"
 
-    def login(self, timeout=600):
+    def login(self, timeout=600, *, initial="", create_user=False):
         deadline = time.monotonic() + timeout
-        buffer = ""
-        stage = "start"
+        buffer = initial
+        stage = "ar_create" if create_user else "start"
+        wake_at = None
         initial_setup = False
         confirmed = False
         actions = 0
@@ -20,7 +21,10 @@ class HuaweiFirstLogin:
         patterns = [
             ("enter", r"(?:Press ENTER to get started\.|"
                       r"Please Press ENTER\.)"),
-            ("username", r"Username:\s*"),
+            ("create_name", r"(?:^|[\r\n])[ \t]*New user ?name:[ \t]*"),
+            ("username", r"(?:^|[\r\n])[ \t]*User ?name:[ \t]*"),
+            ("retry", r"Info:[ \t]*Configuration console exit,"
+                      r"[ \t]*please retry to log on\.?"),
             ("change", r"Change now\?\s*\[Y/N\]:\s*"),
             ("old", r"Please enter old password:\s*"),
             ("new", r"Please enter new password:\s*"),
@@ -58,6 +62,10 @@ class HuaweiFirstLogin:
                     matches.append((match.start(), event, match))
 
             if not matches:
+                if not chunk and wake_at is not None and time.monotonic() >= wake_at:
+                    self.connection.send_command("")
+                    wake_at = None
+
                 buffer = buffer[-16000:]
                 continue
 
@@ -75,11 +83,42 @@ class HuaweiFirstLogin:
                 return True
 
             if event == "enter":
-                if stage not in ("start",):
-                    raise RuntimeError(
-                        "Сеанс прервался во время настройки пароля"
-                    )
+                if stage not in ("start", "ar_create", "ar_login"):
+                    raise RuntimeError("Сеанс прервался во время настройки пароля")
+
+                wake_at = None
+                if any(re.search(p, buffer, re.I) for _, p in patterns):
+                    continue  # Следующий запрос уже пришёл вместе с приглашением Enter
                 response = ""
+
+            elif stage == "ar_create" and (
+                event == "create_name"
+                or (event == "username" and "initial username and password" in before.lower())
+            ):
+                response = self.username
+                stage = "ar_set_password"
+
+            elif stage == "ar_set_password" and event in ("password", "initial", "new"):
+                response = self.new_password
+                stage = "ar_confirm"
+
+            elif stage == "ar_confirm" and event in ("confirm_initial", "confirm_new"):
+                response = self.new_password
+                stage = "ar_login"
+
+            elif stage == "ar_login" and event == "retry":
+                wake_at = time.monotonic() + 2
+                continue
+
+            elif stage == "ar_login" and event == "username":
+                wake_at = None
+                response = self.username
+                stage = "ar_login_password"
+
+            elif stage == "ar_login_password" and event == "password":
+                response = self.new_password
+                confirmed = True
+                stage = "ready"
 
             elif event == "username" and stage == "start":
                 response = self.username

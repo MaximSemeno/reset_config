@@ -9,6 +9,7 @@ from Core.factory_check import (
     parse_startup,
     read_command,
 )
+from Core.first_login import HuaweiFirstLogin
 
 
 LOG_DIR = "flash:/logfile/"
@@ -211,6 +212,26 @@ class HuaweiAR6121:
         print(summary)
         return summary
 
+    def wait_for_console(self, initial="", timeout=600):
+        ready = re.compile(
+            r"^[ \t]*(?:User interface con0 is available|"
+            r"Please press ENTER|Press ENTER to get started|"
+            r"Login authentication)[.!]?[ \t]*$",
+            re.IGNORECASE | re.MULTILINE,
+        )
+        deadline = time.monotonic() + timeout
+        buffer = initial
+
+        while True:
+            if ready.search(clean_terminal(buffer)):
+                return True
+
+            if time.monotonic() >= deadline:
+                return False
+
+            chunk = self.connection.read_output(wait=0.3)
+            buffer = (buffer + chunk)[-8192:]
+
     def reset(self, progress):
         reply = self._reply("factory-configuration reset")
 
@@ -241,11 +262,27 @@ class HuaweiAR6121:
 
         progress("Перезагрузка запрошена, ожидается подтверждение")
         reply = self._reply("y", boot=True, timeout=180)
-
-        if not REBOOT_STARTED.search(reply):
+        started = REBOOT_STARTED.search(reply)
+        if not started:
             self._stop(reply, "Устройство не подтвердило начало перезагрузки")
 
-        progress("Сброс подготовлен, перезагрузка началась")
+        progress("Перезагрузка началась, ожидаем первый вход")
+
+        first_login = HuaweiFirstLogin(self.connection)
+        first_login.login(initial=reply[started.end():], create_user=True)
+
+        progress("Вход после сброса подтверждён. Временная учётка активна")
+        read_command(self.connection, "undo terminal monitor")
+        started = REBOOT_STARTED.search(reply)
+        if not started:
+            self._stop(reply, "Устройство не подтвердило начало перезагрузки")
+
+        progress("Перезагрузка началась, ожидаем консоль")
+
+        if self.wait_for_console(initial=reply[started.end():]):
+            progress("После перезагрузки консоль доступна")
+        else:
+            progress("Перезагрузка началась, за 10 минут консоль не подтверждена")
 
     def process(self, report):
         label = read_command(self.connection, "display elabel")
@@ -288,7 +325,7 @@ class HuaweiAR6121:
             progress("Подготовка сброса")
             self.reset(progress)
 
-        except (ValueError, TimeoutError) as error:
+        except (ValueError, TimeoutError, RuntimeError) as error:
             progress(f"{stage}. Остановлено: {error}")
 
         except (KeyboardInterrupt, EOFError, OSError):
