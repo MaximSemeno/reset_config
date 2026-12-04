@@ -4,6 +4,7 @@ import re
 
 from Core.auth1 import DeviceAuth
 from Core.vendors.huawei import HuaweiS5720
+from Core.vendors.huawei_ar6121 import HuaweiAR6121
 from Core.serial_connection import (
     SerialConnection,
     get_available_ports
@@ -12,6 +13,7 @@ from pathlib import Path
 from Core.report import SessionReport
 from Core.first_login import HuaweiFirstLogin
 from Core.factory_check import FactoryCheck, read_command
+from Core.patch_check import check_patch 
 
 
 
@@ -61,7 +63,19 @@ def process_device(port, report):
         if not auth.login():
             print("[!] Не удалось войти на оборудование")
             return
-        read_command(connection,"undo terminal monitor")
+        
+        read_command(connection, "undo terminal monitor")
+
+        version_output = read_command(connection, "display version")
+        router = HuaweiAR6121.from_version(connection, version_output)
+
+        if router is not None:
+            try:
+                router.process(report)
+            except (ValueError, TimeoutError) as error:
+                print(f"[!] Не удалось прочитать данные маршрутизатора: {error}")
+            return
+
         device = HuaweiS5720(connection) 
 
         if not device.detect():
@@ -112,10 +126,32 @@ def process_device(port, report):
 
         read_command(connection, "undo terminal monitor")
 
+        print("[*] Проверяем работу патча после перезагрузки...")
+
+        patch_output = read_command(
+            connection,
+            "display patch-information",
+            timeout=60,
+        )
+
+        patch_ok, patch_errors = check_patch(patch_output)
+
+        if not patch_ok:
+            for error in patch_errors:
+                print(f"[!] {error}")
+
+            raise RuntimeError(
+                "Работа целевого патча не подтверждена. "
+                "Удаление старых файлов отменено."
+            )
+
+        print("[+] Патч V200R022SPH227 запущен, ошибок не обнаружено")
+        
+
         checker = FactoryCheck(
             connection=connection,
             model=device.model,
-            
+             
         )
 
         check = checker.run()
