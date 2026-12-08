@@ -8,6 +8,7 @@ from Core.factory_check import (
     package_name,
     parse_startup,
     read_command,
+    check_ar_config,
 )
 from Core.first_login import HuaweiFirstLogin
 
@@ -177,40 +178,7 @@ class HuaweiAR6121:
             self.connection.send_raw("\x03")  # Ctrl+C
         raise ValueError(reason)
 
-    def clean_logs(self):
-        files, initial_skips = inventory(self.connection)
-        refusals = []
-
-        for path in sorted(files):
-            reply = self._reply("del /unreserved " + path)
-
-            if YES_NO.search(reply):
-                expected = (
-                    f"Warning: The contents of file {path} "
-                    "cannot be recycled. Continue? [Y/N]:"
-                )
-                if not self._question(reply, re.escape(expected)):
-                    self._stop(reply, "Неизвестный вопрос при удалении " + path)
-
-                reply = self._reply("y", timeout=180)
-
-            if not PROMPT.search(reply):
-                self._stop(reply, "Неизвестный ответ при удалении " + path)
-
-            error = re.search(r"(?im)^\s*Error:[ \t]*([^\n]+)", reply)
-            if error:
-                refusals.append(f"{path[len(LOG_DIR):]} ({error[1].strip()})")
-
-        remaining, final_skips = inventory(self.connection)
-        count = len(remaining)
-
-        if final_skips:
-            summary = f"logfile: осталось файлов — не менее {count} (обход неполный)"
-        else:
-            summary = f"logfile: осталось файлов — {count}"
-
-        print(summary)
-        return summary
+    
 
     def wait_for_console(self, initial="", timeout=600):
         ready = re.compile(
@@ -232,7 +200,7 @@ class HuaweiAR6121:
             chunk = self.connection.read_output(wait=0.3)
             buffer = (buffer + chunk)[-8192:]
 
-    def reset(self, progress):
+    def _reset_and_reboot(self, progress):
         reply = self._reply("factory-configuration reset")
 
         warning = (
@@ -265,24 +233,80 @@ class HuaweiAR6121:
         started = REBOOT_STARTED.search(reply)
         if not started:
             self._stop(reply, "Устройство не подтвердило начало перезагрузки")
+        return reply[started.end():]
+    
+    def clean_logs(self):
+                    files, initial_skips = inventory(self.connection)
+                    refusals = []
+            
+                    for path in sorted(files):
+                        reply = self._reply("del /unreserved " + path)
+            
+                        if YES_NO.search(reply):
+                            expected = (
+                                f"Warning: The contents of file {path} "
+                                "cannot be recycled. Continue? [Y/N]:"
+                            )
+                            if not self._question(reply, re.escape(expected)):
+                                self._stop(reply, "Неизвестный вопрос при удалении " + path)
+            
+                            reply = self._reply("y", timeout=180)
+            
+                        if not PROMPT.search(reply):
+                            self._stop(reply, "Неизвестный ответ при удалении " + path)
+            
+                        error = re.search(r"(?im)^\s*Error:[ \t]*([^\n]+)", reply)
+                        if error:
+                            refusals.append(f"{path[len(LOG_DIR):]} ({error[1].strip()})")
+            
+                    remaining, final_skips = inventory(self.connection)
+                    count = len(remaining)
+            
+                    if final_skips:
+                        summary = f"logfile: осталось файлов — не менее {count} (обход неполный)"
+                    else:
+                        summary = f"logfile: осталось файлов — {count}"
+            
+                    print(summary)
+                    
+                    return summary
+    
+    def reset(self, progress):
+        initial = self._reset_and_reboot(progress)
 
-        progress("Перезагрузка началась, ожидаем первый вход")
+        login = HuaweiFirstLogin(self.connection)
+        progress("Первый вход после сброса")
+        login.login(initial=initial, create_user=True)
 
-        first_login = HuaweiFirstLogin(self.connection)
-        first_login.login(initial=reply[started.end():], create_user=True)
-
-        progress("Вход после сброса подтверждён. Временная учётка активна")
+        progress("Проверяем конфигурацию. Временная учётка активна")
+        read_command(self.connection, "Y",timeout=30)
         read_command(self.connection, "undo terminal monitor")
-        started = REBOOT_STARTED.search(reply)
-        if not started:
-            self._stop(reply, "Устройство не подтвердило начало перезагрузки")
+        progress("Отчистка logfile")
+        try:
+            logs=self.clean_logs()
+            
+        except (ValueError, TimeoutError, RuntimeError):
+                        raise RuntimeError(
+                            "Количество оставшихся файлов неизвестно"
+                        ) from None
+        progress("Отчистка logfile завершена", log_summary=logs)
+        output = read_command(self.connection, "display current-configuration")
 
-        progress("Перезагрузка началась, ожидаем консоль")
+        
 
-        if self.wait_for_console(initial=reply[started.end():]):
-            progress("После перезагрузки консоль доступна")
-        else:
-            progress("Перезагрузка началась, за 10 минут консоль не подтверждена")
+        try:
+            verdict = check_ar_config(output, login.username)
+        except ValueError as error:
+            verdict = f"Проверка не завершена: {error}"
+
+        def cleanup_status(message):
+            progress(f"{verdict} | Повторный сброс: {message}")
+
+        
+        cleanup_status("запрошен")
+        self._reset_and_reboot(cleanup_status)
+        cleanup_status("перезагрузка началась")
+        return
 
     def process(self, report):
         label = read_command(self.connection, "display elabel")
@@ -292,8 +316,10 @@ class HuaweiAR6121:
         stage = "Чтение параметров загрузки"
         logs = ""
 
-        def progress(message):
-            nonlocal stage
+        def progress(message, *, log_summary=None):
+            nonlocal stage, logs
+            if log_summary is not None:
+                logs=log_summary
             stage = message
             text = " | ".join(filter(None, (stage, logs)))
             print(text)
@@ -319,11 +345,12 @@ class HuaweiAR6121:
                 progress("Пропущен оператором")
                 return
 
-            progress("Очистка logfile")
-            logs = self.clean_logs()
-
             progress("Подготовка сброса")
             self.reset(progress)
+            
+            
+
+            
 
         except (ValueError, TimeoutError, RuntimeError) as error:
             progress(f"{stage}. Остановлено: {error}")

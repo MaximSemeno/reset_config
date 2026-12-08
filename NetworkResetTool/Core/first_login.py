@@ -9,10 +9,10 @@ class HuaweiFirstLogin:
         self.default_password = "admin@huawei.com"
         self.new_password = "Qq123456"
 
-    def login(self, timeout=600, *, initial="", create_user=False):
+    def login(self, timeout=600, *, initial="", create_user=False, observe_setup=False):
         deadline = time.monotonic() + timeout
         buffer = initial
-        stage = "ar_create" if create_user else "start"
+        stage = "ar_create" if create_user or observe_setup else "start"
         wake_at = None
         initial_setup = False
         confirmed = False
@@ -20,7 +20,8 @@ class HuaweiFirstLogin:
 
         patterns = [
             ("enter", r"(?:Press ENTER to get started\.|"
-                      r"Please Press ENTER\.)"),
+                      r"Please Press ENTER\.|"
+                      r"[ \t]*Press any key to get started\.?)"),
             ("create_name", r"(?:^|[\r\n])[ \t]*New user ?name:[ \t]*"),
             ("username", r"(?:^|[\r\n])[ \t]*User ?name:[ \t]*"),
             ("retry", r"Info:[ \t]*Configuration console exit,"
@@ -39,7 +40,7 @@ class HuaweiFirstLogin:
             chunk = self.connection.read_output(wait=0.3)
 
             if chunk:
-                print(chunk, end="", flush=True)
+                
                 buffer += chunk
 
             if re.search(
@@ -95,6 +96,8 @@ class HuaweiFirstLogin:
                 event == "create_name"
                 or (event == "username" and "initial username and password" in before.lower())
             ):
+                if observe_setup:
+                    return True
                 response = self.username
                 stage = "ar_set_password"
 

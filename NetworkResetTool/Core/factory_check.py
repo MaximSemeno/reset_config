@@ -1,5 +1,6 @@
 import re
 import time
+import hashlib
 from collections import Counter
 from pathlib import Path
 
@@ -489,3 +490,131 @@ class FactoryCheck:
             # последующей ошибке получения конфигурации.
             result["details"].append(str(error))
             return result
+
+AR_ACCOUNT = re.compile(
+    r"^(local-user|ssh user|snmp-agent usm-user(?: v3)?)\s+(\S+)(?:\s+(.*))?$",
+    re.I,
+)
+
+AR_KEY = re.compile(
+    r"\b(?:peer-public-key|local-key-pair|public-key-code|key-code|keychain|"
+    r"key-id|key-string|key-value|shared-key|pre-shared-key|preshared-key|"
+    r"assign (?:rsa|dsa|ecc)-key|snmp-agent target-host .*?securityname|"
+    r"authentication-key|authentication-keyid|privacy-key|cipher-key|"
+    r"authentication-password|snmp-agent community|password (?:cipher|simple)|"
+    r"password irreversible-cipher|set authentication password)\b",
+    re.I,
+)
+
+AR_LOGICAL = re.compile(
+    r"^interface\s+(?:\S+\.\d+|(?:loopback|tunnel|eth-trunk|dialer|"
+    r"virtual-template|vlanif)\s*\d[\d/.]*)$",
+    re.I,
+)
+AR_FACTORY_INTERFACE_COMMANDS = {
+    ("interface vlanif1", "ip address 192.168.1.1 255.255.255.0"),
+    ("interface vlanif1", "dhcp select interface"),
+    ("interface gigabitethernet0/0/11", "description VirtualPort"),
+}
+
+# SHA-256 строки с PSK из образца чистого AR6121E.
+WDS_LINE_SHA256 = "9952b70affbf2217c5c054f7079b8874f7ca244e96cd22d4c6e00d1d2da4fa4d"
+
+
+def without_reference_wds(output):
+    lines = output.splitlines(keepends=True)
+    parents = []
+
+    for i, raw in enumerate(lines):
+        line = raw.expandtabs()
+        command = line.strip()
+        if not command:
+            continue
+
+        indent = len(line) - len(line.lstrip())
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+
+        if command == "#":
+            continue
+
+        if command.startswith("security wpa2 psk pass-phrase "):
+            path = [name for _, name in parents]
+            if path == ["wlan ac", "security-profile name default-wds"]:
+                digest = hashlib.sha256(" ".join(command.split()).encode()).hexdigest()
+                if digest == WDS_LINE_SHA256:
+                    del lines[i]
+                    break
+
+        parents.append((indent, command))
+
+    return "".join(lines)
+
+def check_ar_config(output, temporary_user):
+    if not re.search(r"(?m)^[ \t]*return[ \t\r]*\n\s*<[^<>\r\n]+>\s*\Z", output):
+        raise ValueError("Нет конца конфигурации и приглашения CLI")
+
+    if not re.search(r"(?im)^interface[ \t]+\S+", output):
+        raise ValueError("В ответе отсутствуют секции интерфейсов")
+
+    sample_version = bool(re.search(
+        r"(?im)^[ \t]*\[V300R023C00SPC100\][ \t]*\r?$",
+        output,
+    ))
+    users = set()
+    interfaces = set()
+    key_lines = 0
+    saw_temp_password = False
+
+    audit_output = without_reference_wds(output) if sample_version else output
+    for (context, command), count in config_records(audit_output).items():
+        text = command or context
+        section = context.casefold()
+
+        if section.startswith("interface "):
+            known = sample_version and (
+                section, command
+            ) in AR_FACTORY_INTERFACE_COMMANDS
+
+            if (command and not known) or (
+                section != "interface vlanif1" and AR_LOGICAL.fullmatch(context)
+            ):
+                interfaces.add(section)
+
+        account = AR_ACCOUNT.fullmatch(text)
+        if account:
+            kind, name, options = account.groups()
+
+            if section == "aaa" and kind.lower() == "local-user" and name == temporary_user:
+                options = (options or "").casefold()
+
+                if re.fullmatch(
+                    r"password (?:irreversible-cipher|cipher) \S+(?:[ \t]{2,}\S+)*",
+                    options,
+                ):
+                    saw_temp_password = True
+                    continue
+
+                if options in ("privilege level 15", "service-type terminal"):
+                    continue
+
+                if sample_version and options == "service-type terminal http":
+                    continue
+
+            users.add(name)
+
+        if AR_KEY.search(text) or re.search(r"\bpsk\s+pass-phrase\s+\S+", text, re.I):
+            key_lines += count
+
+    if saw_temp_password and not (users or key_lines or interfaces):
+        return "Проверка пройдена: в конфигурации отклонений по учёткам, ключам и интерфейсам не найдено"
+
+    result = (
+        f"Требуется проверка: учёток с отклонениями {len(users)}, "
+        f"строк с ключами или паролями {key_lines}, "
+        f"интерфейсов с отклонениями {len(interfaces)}"
+    )
+    if not saw_temp_password:
+        result += ", временная учётка в AAA не подтверждена"
+
+    return result
